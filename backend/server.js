@@ -13,6 +13,7 @@ const cloudinary = require("cloudinary").v2;
 const turso = createDatabaseClient();
 const cron = require("node-cron");
 const webpush = require("web-push");
+const DEFAULT_FIELD_GRAZING_AREA = ["Paddock", "Pond Field"];
 if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
   webpush.setVapidDetails(
     process.env.VAPID_CONTACT_EMAIL || "mailto:admin@example.com",
@@ -462,6 +463,46 @@ async function reconstructFieldLastVacatedDates() {
 // movement history can't have been empty for longer than this.
 const WERN_VILLA_PURCHASE_DATE = "2026-10-23";
 
+async function ensureFieldGrazingTables() {
+  await turso.execute(`
+    CREATE TABLE IF NOT EXISTS fieldGrazingConfig (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      fields TEXT NOT NULL,
+      updatedDate TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await turso.execute({
+    sql: "INSERT OR IGNORE INTO fieldGrazingConfig (id, fields) VALUES (1, ?)",
+    args: [JSON.stringify(DEFAULT_FIELD_GRAZING_AREA)],
+  });
+  await turso.execute(`
+    CREATE TABLE IF NOT EXISTS fieldGrazingHistory (
+      fieldName TEXT PRIMARY KEY,
+      emptySince TEXT,
+      updatedDate TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+}
+
+async function getActiveFieldGrazingArea() {
+  await ensureFieldGrazingTables();
+  const result = await turso.execute(
+    "SELECT fields FROM fieldGrazingConfig WHERE id = 1"
+  );
+  const storedFields = result.rows[0] && result.rows[0].fields;
+
+  if (typeof storedFields !== "string") {
+    throw new Error("The active field grazing area is missing.");
+  }
+
+  const fields = JSON.parse(storedFields);
+  if (!Array.isArray(fields) || fields.some((name) => typeof name !== "string")) {
+    throw new Error("The active field grazing area is invalid.");
+  }
+
+  return fields;
+}
+
 async function ensureFieldEmptySinceColumn() {
   try {
     await turso.execute("ALTER TABLE fields ADD COLUMN emptySince TEXT");
@@ -471,6 +512,8 @@ async function ensureFieldEmptySinceColumn() {
     }
   }
 
+  await ensureFieldGrazingTables();
+
   const [lastVacatedDate, fieldsResult, flockResult] = await Promise.all([
     reconstructFieldLastVacatedDates(),
     turso.execute("SELECT name, farm, emptySince FROM fields"),
@@ -479,6 +522,7 @@ async function ensureFieldEmptySinceColumn() {
     ),
   ]);
 
+  const activeGrazingArea = await getActiveFieldGrazingArea();
   const occupiedFieldNames = new Set(flockResult.rows.map((row) => row.currentField));
   const nowIso = new Date().toISOString();
 
@@ -523,29 +567,71 @@ async function ensureFieldEmptySinceColumn() {
       });
     }
   }
+
+  await syncFieldEmptyStatus(activeGrazingArea);
 }
 
-// Recomputes emptySince for the given field names based on whether any
-// group currently occupies them. Call this whenever a group's currentField
-// changes (moving groups, creating groups, etc).
-async function syncFieldEmptyStatus(fieldNames) {
+// Recomputes grazing history for direct fields and any active combined area.
+async function syncFieldEmptyStatus(fieldNames, resetEmptyNames = []) {
   const names = [...new Set((fieldNames || []).filter(Boolean))];
+  if (names.length === 0) return;
+
+  const forceResetNames = new Set(resetEmptyNames);
+  const activeGrazingArea = await getActiveFieldGrazingArea();
+  const activeAreaTouched = activeGrazingArea.some((name) => names.includes(name));
+  const groups = activeAreaTouched ? [activeGrazingArea] : [];
+  const handledNames = new Set(activeAreaTouched ? activeGrazingArea : []);
 
   for (const name of names) {
-    const occupiedResult = await turso.execute({
-      sql: "SELECT 1 FROM flockRegister WHERE currentField = ? LIMIT 1",
-      args: [name],
-    });
+    if (!handledNames.has(name)) {
+      groups.push([name]);
+    }
+  }
 
-    if (occupiedResult.rows.length > 0) {
+  for (const group of groups) {
+    if (group.length === 0) continue;
+
+    const placeholders = group.map(() => "?").join(", ");
+    const occupiedResult = await turso.execute({
+      sql: `SELECT 1 FROM flockRegister WHERE currentField IN (${placeholders}) LIMIT 1`,
+      args: group,
+    });
+    const fieldRows = occupiedResult.rows.length > 0
+      ? []
+      : await turso.execute({
+          sql: `SELECT f.name,
+                       CASE
+                         WHEN h.fieldName IS NOT NULL THEN h.emptySince
+                         ELSE f.emptySince
+                       END AS emptySince
+                FROM fields f
+                LEFT JOIN fieldGrazingHistory h ON h.fieldName = f.name
+                WHERE f.name IN (${placeholders})`,
+          args: group,
+        });
+    const existingEmptySince = new Map(
+      fieldRows.rows?.map((row) => [row.name, row.emptySince]) ?? []
+    );
+    const nowIso = new Date().toISOString();
+
+    for (const name of group) {
+      const emptySince = occupiedResult.rows.length > 0
+        ? null
+        : forceResetNames.has(name) || !existingEmptySince.get(name)
+          ? nowIso
+          : existingEmptySince.get(name);
+
       await turso.execute({
-        sql: "UPDATE fields SET emptySince = NULL WHERE name = ?",
-        args: [name],
+        sql: "UPDATE fields SET emptySince = ? WHERE name = ?",
+        args: [emptySince, name],
       });
-    } else {
       await turso.execute({
-        sql: "UPDATE fields SET emptySince = ? WHERE name = ? AND emptySince IS NULL",
-        args: [new Date().toISOString(), name],
+        sql: `INSERT INTO fieldGrazingHistory (fieldName, emptySince, updatedDate)
+              VALUES (?, ?, CURRENT_TIMESTAMP)
+              ON CONFLICT(fieldName) DO UPDATE SET
+                emptySince = excluded.emptySince,
+                updatedDate = CURRENT_TIMESTAMP`,
+        args: [name, emptySince],
       });
     }
   }
@@ -4260,6 +4346,92 @@ app.get("/withdrawals-count", async (req, res) => {
     res.status(500).json(error);
   }
 });
+
+function getSupportedFieldGrazingAreas(fields) {
+  const fieldFor = (role) => {
+    const field = fields.find((item) =>
+      new RegExp(`\\b${role}\\b`, "i").test(item.name)
+    );
+    return field ? field.name : null;
+  };
+  const paddock = fieldFor("paddock");
+  const pond = fieldFor("pond");
+  const south = fieldFor("south");
+  const north = fieldFor("north");
+
+  return [
+    [paddock, pond],
+    [paddock, south],
+    [paddock, south, north],
+    [paddock, pond, south, north],
+  ].filter((area) => area.every(Boolean));
+}
+
+app.get("/field-grazing-area", async (req, res) => {
+  try {
+    res.json({ fields: await getActiveFieldGrazingArea() });
+  } catch (error) {
+    console.error("Failed to load active field grazing area:", error.message);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.put("/field-grazing-area", async (req, res) => {
+  try {
+    const requestedFields = req.body && req.body.fields;
+    if (
+      !Array.isArray(requestedFields) ||
+      requestedFields.some((name) => typeof name !== "string")
+    ) {
+      return res.status(400).json({ error: "Fields must be an array of names." });
+    }
+
+    let activeFields = [];
+    if (requestedFields.length > 0) {
+      const availableFields = await turso.execute({
+        sql: `SELECT name FROM fields
+              WHERE farm = ?`,
+        args: ["Wern Villa"],
+      });
+      const supportedAreas = getSupportedFieldGrazingAreas(availableFields.rows);
+      const requestedSet = new Set(
+        requestedFields.map((name) => name.trim().toLowerCase())
+      );
+      const matchingArea = supportedAreas.find(
+        (area) =>
+          area.length === requestedFields.length &&
+          area.every((name) => requestedSet.has(name.toLowerCase()))
+      );
+
+      if (!matchingArea || requestedSet.size !== requestedFields.length) {
+        return res.status(400).json({
+          error: "Choose one of the supported Wern Villa grazing areas.",
+        });
+      }
+      activeFields = matchingArea;
+    }
+
+    const previousFields = await getActiveFieldGrazingArea();
+    await turso.execute({
+      sql: `INSERT INTO fieldGrazingConfig (id, fields, updatedDate)
+            VALUES (1, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(id) DO UPDATE SET
+              fields = excluded.fields,
+              updatedDate = CURRENT_TIMESTAMP`,
+      args: [JSON.stringify(activeFields)],
+    });
+    await syncFieldEmptyStatus(
+      [...previousFields, ...activeFields],
+      previousFields.filter((name) => !activeFields.includes(name))
+    );
+
+    res.json({ fields: activeFields });
+  } catch (error) {
+    console.error("Failed to update active field grazing area:", error.message);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.get("/field-status", async (req, res) => {
   try {
     const fieldsResult = await turso.execute(
@@ -4273,6 +4445,18 @@ app.get("/field-status", async (req, res) => {
     const sheepResult = await turso.execute(
       "SELECT * FROM sheep"
     );
+    const activeGrazingArea = await getActiveFieldGrazingArea();
+    const historyResult = await turso.execute(
+      "SELECT fieldName, emptySince FROM fieldGrazingHistory"
+    );
+    const historyByField = new Map(
+      historyResult.rows.map((row) => [row.fieldName, row.emptySince])
+    );
+    const occupiedInActiveArea =
+      activeGrazingArea.length > 0 &&
+      [...groupsResult.rows, ...sheepResult.rows].some((item) =>
+        activeGrazingArea.includes(item.currentField)
+      );
 
     const fieldStatus = fieldsResult.rows.map(
       (field) => {
@@ -4290,14 +4474,20 @@ app.get("/field-status", async (req, res) => {
               field.name
           ).length;
 
-        const occupied = groupsInField.length > 0;
+        const occupied =
+          groupsInField.length > 0 ||
+          sheepCount > 0 ||
+          (activeGrazingArea.includes(field.name) && occupiedInActiveArea);
+        const emptySince = historyByField.has(field.name)
+          ? historyByField.get(field.name)
+          : field.emptySince;
 
         const daysEmpty =
-          !occupied && field.emptySince
+          !occupied && emptySince
             ? Math.max(
                 0,
                 Math.floor(
-                  (Date.now() - new Date(field.emptySince).getTime()) /
+                  (Date.now() - new Date(emptySince).getTime()) /
                     (1000 * 60 * 60 * 24)
                 )
               )

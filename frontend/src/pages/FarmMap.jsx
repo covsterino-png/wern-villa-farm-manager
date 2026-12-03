@@ -2,14 +2,14 @@ import { useEffect, useState } from "react";
 import { API } from "../api";
 import { WERN_VILLA_BUILDINGS } from "./outbuildingsData";
 
-const FIELD_MERGE_KEY = "wernVillaFieldMerges";
-const DEFAULT_FIELD_MERGES = [["Pond Field", "Paddock"]];
-
 export default function FarmMap({ onOpenOutbuildings }) {
   const [fieldStatus, setFieldStatus] =
     useState([]);
   const [farm, setFarm] = useState("Wern Villa");
-  const [fieldMerges, setFieldMerges] = useState(loadFieldMerges);
+  const [fieldMerges, setFieldMerges] = useState([]);
+  const [fieldGrazingAreaLoaded, setFieldGrazingAreaLoaded] = useState(false);
+  const [fieldGrazingAreaSaving, setFieldGrazingAreaSaving] = useState(false);
+  const [fieldGrazingAreaError, setFieldGrazingAreaError] = useState("");
   const [editingFieldMerges, setEditingFieldMerges] = useState(false);
 
   useEffect(() => {
@@ -20,8 +20,79 @@ export default function FarmMap({ onOpenOutbuildings }) {
   }, []);
 
   useEffect(() => {
-    localStorage.setItem(FIELD_MERGE_KEY, JSON.stringify(fieldMerges));
-  }, [fieldMerges]);
+    let cancelled = false;
+    fetch(`${API}/field-grazing-area`)
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || "Failed to load the active grazing area.");
+        }
+        if (
+          !data ||
+          !Array.isArray(data.fields) ||
+          data.fields.some((name) => typeof name !== "string")
+        ) {
+          throw new Error("The server returned an invalid grazing area.");
+        }
+        if (!cancelled) {
+          setFieldMerges(data.fields.length ? [data.fields] : []);
+        }
+      })
+      .catch((error) => {
+        console.error("Failed to load the active grazing area:", error);
+        if (!cancelled) {
+          setFieldGrazingAreaError(error.message);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setFieldGrazingAreaLoaded(true);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const saveFieldGrazingArea = async (fields) => {
+    setFieldGrazingAreaSaving(true);
+    setFieldGrazingAreaError("");
+    try {
+      const response = await fetch(`${API}/field-grazing-area`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fields }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "Failed to save the grazing area.");
+      }
+      if (
+        !data ||
+        !Array.isArray(data.fields) ||
+        data.fields.some((name) => typeof name !== "string")
+      ) {
+        throw new Error("The server returned an invalid grazing area.");
+      }
+      setFieldMerges(data.fields.length ? [data.fields] : []);
+
+      const statusResponse = await fetch(`${API}/field-status`);
+      const statusData = await statusResponse.json();
+      if (!statusResponse.ok) {
+        throw new Error(statusData.error || "Grazing area saved, but field status could not be refreshed.");
+      }
+      if (!Array.isArray(statusData)) {
+        throw new Error("Grazing area saved, but the server returned invalid field status.");
+      }
+      setFieldStatus(statusData);
+    } catch (error) {
+      console.error("Failed to save the active grazing area:", error);
+      setFieldGrazingAreaError(error.message);
+    } finally {
+      setFieldGrazingAreaSaving(false);
+    }
+  };
 
   const fieldsForFarm = fieldStatus.filter(
     (f) => (f.farm || "Gellidywyll") === farm
@@ -233,6 +304,15 @@ export default function FarmMap({ onOpenOutbuildings }) {
         </div>
       )}
 
+      {farm === "Wern Villa" && fieldGrazingAreaError && (
+        <div
+          role="alert"
+          style={{ color: "#ff8a80", textAlign: "center", marginBottom: "12px" }}
+        >
+          {fieldGrazingAreaError}
+        </div>
+      )}
+
       {farm === "Wern Villa" && editingFieldMerges && (
         <div
           style={{
@@ -244,12 +324,15 @@ export default function FarmMap({ onOpenOutbuildings }) {
           }}
         >
           <div>Choose the area being grazed. Field positions stay fixed on the map.</div>
+          {!fieldGrazingAreaLoaded && <div>Loading current grazing area...</div>}
+          {fieldGrazingAreaSaving && <div>Saving grazing area...</div>}
           {mergeOptions.map((option) => (
             <button
               key={option.label}
-              onClick={() =>
-                setFieldMerges([option.fields.map((field) => field.name)])
-              }
+              disabled={!fieldGrazingAreaLoaded || fieldGrazingAreaSaving}
+              onClick={() => saveFieldGrazingArea(
+                option.fields.map((field) => field.name)
+              )}
               style={{
                 ...mergeButtonStyle,
                 background:
@@ -260,7 +343,8 @@ export default function FarmMap({ onOpenOutbuildings }) {
             </button>
           ))}
           <button
-            onClick={() => setFieldMerges([])}
+            disabled={!fieldGrazingAreaLoaded || fieldGrazingAreaSaving}
+            onClick={() => saveFieldGrazingArea([])}
             style={{
               ...mergeButtonStyle,
               background: selectedMerge ? "#263238" : "#03a9f4",
@@ -412,27 +496,6 @@ function FieldCard({
       </div>
     </div>
   );
-}
-
-function loadFieldMerges() {
-  try {
-    const stored = localStorage.getItem(FIELD_MERGE_KEY);
-    if (stored === null) {
-      return DEFAULT_FIELD_MERGES.map((group) => [...group]);
-    }
-
-    const parsed = JSON.parse(stored);
-    return Array.isArray(parsed)
-      ? parsed.filter(
-          (group) =>
-            Array.isArray(group) &&
-            group.length > 1 &&
-            group.every((name) => typeof name === "string")
-        )
-      : [];
-  } catch {
-    return DEFAULT_FIELD_MERGES.map((group) => [...group]);
-  }
 }
 
 function buildFieldMergeOptions(fields) {
