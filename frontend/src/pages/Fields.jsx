@@ -5,7 +5,7 @@ export default function Fields() {
   const [fields, setFields] = useState([]);
   const [newField, setNewField] = useState("");
   const [newParcelNumber, setNewParcelNumber] = useState("");
-  const [newFieldFarm, setNewFieldFarm] = useState("Gellidywyll");
+  const [newFieldFarm, setNewFieldFarm] = useState("Wern Villa");
   const [newFieldType, setNewFieldType] = useState("field");
 
   function loadFields() {
