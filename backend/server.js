@@ -140,6 +140,25 @@ async function ensureTransactionsTable() {
   });
 }
 
+async function ensureTransactionEventsTable() {
+  await turso.execute(`
+    CREATE TABLE IF NOT EXISTS transactionEvents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      transactionId INTEGER NOT NULL,
+      action TEXT NOT NULL,
+      amount REAL NOT NULL,
+      description TEXT,
+      transDate TEXT,
+      payer TEXT,
+      payee TEXT,
+      shared INTEGER DEFAULT 0,
+      userName TEXT NOT NULL,
+      note TEXT,
+      createdAt TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+}
+
 async function ensureTreatmentColumns() {
   try {
     await turso.execute(
@@ -1457,8 +1476,13 @@ app.post("/auth/passkey/register/verify", async (req, res) => {
   }
 });
 
-ensureTransactionsTable().catch((error) => {
-  console.error("Failed to ensure transactions table:", error);
+const transactionSchemaReady = Promise.all([
+  ensureTransactionsTable(),
+  ensureTransactionEventsTable(),
+  ensureChangeLogTable(),
+]);
+transactionSchemaReady.catch((error) => {
+  console.error("Failed to ensure transaction tables:", error);
 });
 
 ensureTreatmentColumns().catch((error) => {
@@ -1644,21 +1668,53 @@ app.get("/receipts", async (req, res) => {
   }
 });
 
-// Financial transactions: create / list / settle
+// Financial transactions: create / list / settle / reverse
 app.get("/transactions", async (req, res) => {
   try {
+    await transactionSchemaReady;
     const result = await turso.execute({
       sql: `
-        SELECT *
-        FROM transactions
-        ORDER BY id DESC
+        SELECT t.*,
+          COALESCE(
+            (SELECT e.createdAt FROM transactionEvents e
+             WHERE e.transactionId = t.id AND e.action = 'settled'
+             ORDER BY e.id DESC LIMIT 1),
+            (SELECT c.changedAt FROM changeLog c
+             WHERE c.path = '/transactions/' || t.id || '/settle'
+               AND c.method = 'PUT'
+             ORDER BY c.id DESC LIMIT 1)
+          ) AS settledAt,
+          COALESCE(
+            (SELECT e.userName FROM transactionEvents e
+             WHERE e.transactionId = t.id AND e.action = 'settled'
+             ORDER BY e.id DESC LIMIT 1),
+            (SELECT c.userName FROM changeLog c
+             WHERE c.path = '/transactions/' || t.id || '/settle'
+               AND c.method = 'PUT'
+             ORDER BY c.id DESC LIMIT 1)
+          ) AS settledBy
+        FROM transactions t
+        ORDER BY COALESCE(settledAt, t.transDate) DESC, t.id DESC
       `,
     });
 
-    res.json(result.rows);
+    const eventsResult = await turso.execute({
+      sql: "SELECT * FROM transactionEvents ORDER BY id DESC",
+    });
+    const eventsByTransaction = new Map();
+    for (const event of eventsResult.rows) {
+      const history = eventsByTransaction.get(event.transactionId) || [];
+      history.push(event);
+      eventsByTransaction.set(event.transactionId, history);
+    }
+
+    res.json(result.rows.map((transaction) => ({
+      ...transaction,
+      settlementHistory: eventsByTransaction.get(transaction.id) || [],
+    })));
   } catch (error) {
     console.error(error);
-    res.status(500).json(error);
+    res.status(500).json({ error: "Could not load transactions" });
   }
 });
 
@@ -1716,24 +1772,167 @@ app.post("/transactions", upload.single("receipt"), async (req, res) => {
 });
 
 app.put("/transactions/:id/settle", async (req, res) => {
+  let tx;
   try {
-    await turso.execute({
+    if (!isValidUserName(req.user)) return res.status(403).json({ error: "Unknown user" });
+    await transactionSchemaReady;
+    tx = await turso.transaction("write");
+    const result = await tx.execute({
+      sql: "SELECT * FROM transactions WHERE id = ?",
+      args: [req.params.id],
+    });
+    const transaction = result.rows[0];
+    if (!transaction) {
+      await tx.rollback();
+      tx = null;
+      return res.status(404).json({ error: "Transaction not found" });
+    }
+    if (Number(transaction.settled)) {
+      await tx.rollback();
+      tx = null;
+      return res.status(409).json({ error: "Transaction is already settled" });
+    }
+
+    const update = await tx.execute({
       sql: `
         UPDATE transactions
-        SET settled = 1,
-            amount = 0
-        WHERE id = ?
+        SET settled = 1
+        WHERE id = ? AND settled = 0
       `,
       args: [req.params.id],
     });
+    if (update.rowsAffected !== 1) {
+      await tx.rollback();
+      tx = null;
+      return res.status(409).json({ error: "Transaction was changed; reload and try again" });
+    }
+    await tx.execute({
+      sql: `
+        INSERT INTO transactionEvents
+          (transactionId, action, amount, description, transDate, payer, payee, shared, userName)
+        VALUES (?, 'settled', ?, ?, ?, ?, ?, ?, ?)
+      `,
+      args: [
+        transaction.id,
+        transaction.amount,
+        transaction.description,
+        transaction.transDate,
+        transaction.payer,
+        transaction.payee,
+        transaction.shared ? 1 : 0,
+        req.user,
+      ],
+    });
+    await tx.commit();
+    tx = null;
 
     res.json({ success: true });
   } catch (error) {
+    if (tx) await tx.rollback().catch((rollbackError) => console.error("Settlement rollback error:", rollbackError));
     console.error(error);
-    res.status(500).json(error);
+    res.status(500).json({ error: "Could not settle transaction" });
   }
 });
 
+app.put("/transactions/:id/reverse-settlement", async (req, res) => {
+  let tx;
+  try {
+    if (!isValidUserName(req.user)) return res.status(403).json({ error: "Unknown user" });
+    const note = typeof req.body?.note === "string" ? req.body.note.trim() : "";
+    if (!note || note.length > 500) {
+      return res.status(400).json({ error: "A reversal reason of up to 500 characters is required" });
+    }
+
+    await transactionSchemaReady;
+    tx = await turso.transaction("write");
+    const result = await tx.execute({
+      sql: "SELECT * FROM transactions WHERE id = ?",
+      args: [req.params.id],
+    });
+    const transaction = result.rows[0];
+    if (!transaction) {
+      await tx.rollback();
+      tx = null;
+      return res.status(404).json({ error: "Transaction not found" });
+    }
+    if (!Number(transaction.settled)) {
+      await tx.rollback();
+      tx = null;
+      return res.status(409).json({ error: "Transaction is not settled" });
+    }
+    const storedAmount = Number(transaction.amount);
+    const zeroAmountWasCaptured = storedAmount === 0 && (await tx.execute({
+        sql: `
+          SELECT id
+          FROM transactionEvents
+          WHERE transactionId = ? AND action = 'settled' AND amount = 0
+          ORDER BY id DESC
+          LIMIT 1
+        `,
+        args: [transaction.id],
+      })).rows.length > 0;
+    const originalAmountAvailable = Number.isFinite(storedAmount) && (
+      storedAmount !== 0 || zeroAmountWasCaptured
+    );
+    const restoredAmount = req.body?.restoredAmount;
+    if (!originalAmountAvailable && (
+      typeof restoredAmount !== "number" ||
+      !Number.isFinite(restoredAmount) ||
+      restoredAmount <= 0
+    )) {
+      await tx.rollback();
+      tx = null;
+      return res.status(409).json({
+        error: "The original amount is unavailable. Enter the amount from the receipt to reopen this transaction",
+      });
+    }
+    if (originalAmountAvailable && restoredAmount !== undefined) {
+      await tx.rollback();
+      tx = null;
+      return res.status(400).json({ error: "This transaction already has a recorded amount" });
+    }
+    const amountToRestore = originalAmountAvailable ? storedAmount : restoredAmount;
+    const eventNote = originalAmountAvailable
+      ? note
+      : `Original amount manually restored to £${amountToRestore.toFixed(2)}. ${note}`;
+
+    const update = await tx.execute({
+      sql: "UPDATE transactions SET settled = 0, amount = ? WHERE id = ? AND settled = 1",
+      args: [amountToRestore, req.params.id],
+    });
+    if (update.rowsAffected !== 1) {
+      await tx.rollback();
+      tx = null;
+      return res.status(409).json({ error: "Transaction was changed; reload and try again" });
+    }
+    await tx.execute({
+      sql: `
+        INSERT INTO transactionEvents
+          (transactionId, action, amount, description, transDate, payer, payee, shared, userName, note)
+        VALUES (?, 'reversed', ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+      args: [
+        transaction.id,
+        amountToRestore,
+        transaction.description,
+        transaction.transDate,
+        transaction.payer,
+        transaction.payee,
+        transaction.shared ? 1 : 0,
+        req.user,
+        eventNote,
+      ],
+    });
+    await tx.commit();
+    tx = null;
+
+    return res.json({ success: true });
+  } catch (error) {
+    if (tx) await tx.rollback().catch((rollbackError) => console.error("Reversal rollback error:", rollbackError));
+    console.error(error);
+    return res.status(500).json({ error: "Could not reverse settlement" });
+  }
+});
 app.post(
   "/receipts/ocr",
   upload.single("receipt"),
@@ -4784,10 +4983,6 @@ ensureAuthUsersTable().catch((error) => {
 
 ensureAppOpenEventsTable().catch((error) => {
   console.error("Failed to ensure app open events table:", error);
-});
-
-ensureChangeLogTable().catch((error) => {
-  console.error("Failed to ensure change log table:", error);
 });
 
 ensureClickLogTable().catch((error) => {

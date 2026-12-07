@@ -6,6 +6,25 @@ const FINANCE_USERS = ["David", "Gemma"];
 const getDefaultPayee = (activeUser) =>
   activeUser === "David" ? "Gemma" : "David";
 
+const hasRecordedAmount = (transaction) => {
+  const amount = Number(transaction.amount);
+  return Number.isFinite(amount) && (
+    amount !== 0 ||
+    Number(transaction.settled) !== 1 ||
+    (transaction.settlementHistory || []).some(
+      (event) => event.action === "settled" && Number(event.amount) === 0
+    )
+  );
+};
+
+const getOwedAmount = (transaction) => {
+  if (!hasRecordedAmount(transaction)) return "original amount unavailable";
+  const amount = Number(transaction.amount);
+  return transaction.shared
+    ? `£${(amount / 2).toFixed(2)} each`
+    : `£${amount.toFixed(2)}`;
+};
+
 const compressImage = (file) => {
   return new Promise((resolve) => {
     const reader = new FileReader();
@@ -40,6 +59,9 @@ export default function FinancialRegister({ user }) {
   const [selectedUser, setSelectedUser] = useState(null);
   const [detailUser, setDetailUser] = useState(null);
   const [receiptFile, setReceiptFile] = useState(null);
+  const [transactionView, setTransactionView] = useState("unsettled");
+  const [transactionSearch, setTransactionSearch] = useState("");
+  const [actionError, setActionError] = useState("");
 
   const load = async () => {
     try {
@@ -117,28 +139,63 @@ export default function FinancialRegister({ user }) {
 
   const settle = async (id) => {
     try {
-      const target = transactions.find((t) => t.id === id);
-      if (!target) return;
-
-      const payload = {
-        ...target,
-        settled: true,
-        amount: 0,
-      };
-
-      await fetch(`${API}/transactions/${id}/settle`, {
+      setActionError("");
+      const response = await fetch(`${API}/transactions/${id}/settle`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
       });
-      load();
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        throw new Error(result.error || "Could not settle transaction");
+      }
+      await load();
     } catch (e) {
       console.error(e);
+      setActionError(e.message || "Could not settle transaction");
+    }
+  };
+
+  const reverseSettlement = async (transaction) => {
+    let restoredAmount;
+    if (!hasRecordedAmount(transaction)) {
+      const amountInput = window.prompt(
+        `The original amount for "${transaction.description || `Transaction #${transaction.id}`}" is missing.\n\nEnter the original amount shown on the receipt to restore it:`
+      );
+      if (amountInput === null) return;
+      restoredAmount = Number(amountInput);
+      if (!Number.isFinite(restoredAmount) || restoredAmount <= 0) {
+        setActionError("Enter a valid original amount greater than zero.");
+        return;
+      }
+    }
+
+    const note = window.prompt(
+      `Reopen "${transaction.description || `Transaction #${transaction.id}`}" and return it to the balances?\n\nEnter a reason for the audit log:`
+    );
+    if (!note?.trim()) return;
+
+    try {
+      setActionError("");
+      const response = await fetch(`${API}/transactions/${transaction.id}/reverse-settlement`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          note: note.trim(),
+          ...(restoredAmount === undefined ? {} : { restoredAmount }),
+        }),
+      });
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        throw new Error(result.error || "Could not reverse settlement");
+      }
+      await load();
+    } catch (e) {
+      console.error(e);
+      setActionError(e.message || "Could not reverse settlement");
     }
   };
 
   const balances = (transactions || []).reduce((acc, t) => {
-    if (t.settled) return acc;
+    if (Number(t.settled) === 1) return acc;
 
     const payer = t.payer;
     const payee = t.payee;
@@ -158,11 +215,28 @@ export default function FinancialRegister({ user }) {
 
   const users = FINANCE_USERS.slice();
 
-  const filteredTransactions = (selectedUser
-    ? transactions.filter(
-        (t) => !t.settled && (t.payer === selectedUser || t.payee === selectedUser)
-      )
-    : transactions.filter((t) => !t.settled));
+  const filteredTransactions = transactions.filter((t) => {
+    if ((Number(t.settled) === 1) !== (transactionView === "settled")) return false;
+    if (selectedUser && t.payer !== selectedUser && t.payee !== selectedUser) return false;
+    if (transactionView === "settled" && transactionSearch.trim()) {
+      const query = transactionSearch.trim().toLowerCase();
+      const historyText = (t.settlementHistory || [])
+        .flatMap((event) => [event.userName, event.note, event.createdAt, event.action])
+        .join(" ");
+      const searchable = [
+        t.id,
+        t.description,
+        t.transDate,
+        t.payer,
+        t.payee,
+        t.settledBy,
+        t.settledAt,
+        historyText,
+      ].join(" ").toLowerCase();
+      if (!searchable.includes(query)) return false;
+    }
+    return true;
+  });
 
   return (
     <div style={{ padding: "20px", color: "white" }}>
@@ -399,8 +473,53 @@ export default function FinancialRegister({ user }) {
 
         <div>
           <h2 style={{ color: "#03a9f4", marginTop: 0 }}>Transactions</h2>
-
-          {filteredTransactions.length === 0 && <p>No transactions yet.</p>}
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+            {[
+              ["unsettled", "Unsettled"],
+              ["settled", "Settled history"],
+            ].map(([view, label]) => (
+              <button
+                key={view}
+                onClick={() => {
+                  setTransactionView(view);
+                  setActionError("");
+                }}
+                style={{
+                  background: transactionView === view ? "#03a9f4" : "#2b2b2b",
+                  color: "white",
+                  border: "1px solid #444",
+                  padding: "8px 12px",
+                  borderRadius: 8,
+                  cursor: "pointer",
+                }}
+              >
+                {label}
+              </button>
+            ))}
+            {transactionView === "settled" && (
+              <input
+                type="search"
+                aria-label="Search settled transactions"
+                placeholder="Search description, person, date or transaction ID"
+                value={transactionSearch}
+                onChange={(e) => setTransactionSearch(e.target.value)}
+                style={{
+                  flex: "1 1 260px",
+                  padding: "8px",
+                  borderRadius: 8,
+                  border: "1px solid #444",
+                  background: "#121212",
+                  color: "white",
+                }}
+              />
+            )}
+          </div>
+          {actionError && (
+            <p role="alert" style={{ color: "#ff8a80" }}>{actionError}</p>
+          )}
+          {filteredTransactions.length === 0 && (
+            <p>{transactionView === "settled" ? "No matching settled transactions." : "No unsettled transactions."}</p>
+          )}
 
           {filteredTransactions.map((t) => (
             <div key={t.id} style={{ background: "#1f1f1f", padding: "14px", borderRadius: "12px", marginBottom: "10px", border: "1px solid #333" }}>
@@ -412,10 +531,35 @@ export default function FinancialRegister({ user }) {
                     <div>Paid by: <strong style={{ color: "white" }}>{t.payer}</strong></div>
                     {t.payee && (
                       <div>
-                        Owes: <strong style={{ color: "white" }}>{t.payee}</strong> — {t.shared ? `£${(Number(t.amount || 0) / 2).toFixed(2)} each` : `£${(Number(t.amount) || 0).toFixed(2)}`}
+                        Owes: <strong style={{ color: "white" }}>{t.payee}</strong> — {getOwedAmount(t)}
                       </div>
                     )}
                   </div>
+                  {Number(t.settled) === 1 && (
+                    <div style={{ marginTop: 10, color: "#aaa", fontSize: 13 }}>
+                      <div>
+                        Currently settled by <strong style={{ color: "white" }}>{t.settledBy || "Unknown"}</strong>
+                        {t.settledAt ? ` on ${String(t.settledAt).replace("T", " ")}` : ""}
+                      </div>
+                    </div>
+                  )}
+                  {t.settlementHistory?.length > 0 && (
+                    <div style={{ marginTop: 8, color: "#aaa", fontSize: 13 }}>
+                      <strong>Settlement history</strong>
+                      <div style={{ marginTop: 6, paddingLeft: 10, borderLeft: "2px solid #444" }}>
+                        {t.settlementHistory.map((event) => (
+                          <div key={event.id} style={{ marginBottom: 6 }}>
+                            <strong>{event.action === "settled" ? "Settled" : "Reopened"}</strong>
+                            {` by ${event.userName} on ${String(event.createdAt).replace("T", " ")}`}
+                            {Number.isFinite(Number(event.amount)) && (
+                              <div>Recorded amount: £{Number(event.amount).toFixed(2)}</div>
+                            )}
+                            {event.note && <div>Reason: {event.note}</div>}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   {t.receiptImageUrl && (
                     <div style={{ marginTop: 12 }}>
                       <a href={t.receiptImageUrl} target="_blank" rel="noopener noreferrer" style={{ color: "#03a9f4", textDecoration: "underline", fontSize: "0.9rem" }}>
@@ -426,12 +570,16 @@ export default function FinancialRegister({ user }) {
                 </div>
 
                 <div style={{ textAlign: "right", minWidth: "120px" }}>
-                  <div style={{ fontWeight: "bold", fontSize: "1.05rem" }}>£{(Number(t.amount) || 0).toFixed(2)}</div>
+                  <div style={{ fontWeight: "bold", fontSize: "1.05rem" }}>
+                    {hasRecordedAmount(t) ? `£${Number(t.amount).toFixed(2)}` : "Amount unavailable"}
+                  </div>
                   <div style={{ marginTop: 8 }}>
-                    {!t.settled ? (
+                    {Number(t.settled) !== 1 ? (
                       <button onClick={() => settle(t.id)} style={{ background: "#03a9f4", color: "white", border: "none", padding: "8px 12px", borderRadius: 8, cursor: "pointer" }}>Settle</button>
+                    ) : hasRecordedAmount(t) ? (
+                      <button onClick={() => reverseSettlement(t)} style={{ background: "#8d5a00", color: "white", border: "none", padding: "8px 12px", borderRadius: 8, cursor: "pointer" }}>Reopen</button>
                     ) : (
-                      <span style={{ color: "#4caf50", fontWeight: "bold" }}>Settled</span>
+                      <button onClick={() => reverseSettlement(t)} style={{ background: "#8d5a00", color: "white", border: "none", padding: "8px 12px", borderRadius: 8, cursor: "pointer" }}>Restore &amp; reopen</button>
                     )}
                   </div>
                 </div>
