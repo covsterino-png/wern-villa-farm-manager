@@ -216,9 +216,10 @@ export default function FinancialRegister({ user }) {
   const users = FINANCE_USERS.slice();
 
   const filteredTransactions = transactions.filter((t) => {
-    if ((Number(t.settled) === 1) !== (transactionView === "settled")) return false;
+    const showSettledHistory = user === "David" && transactionView === "settled";
+    if ((Number(t.settled) === 1) !== showSettledHistory) return false;
     if (selectedUser && t.payer !== selectedUser && t.payee !== selectedUser) return false;
-    if (transactionView === "settled" && transactionSearch.trim()) {
+    if (showSettledHistory && transactionSearch.trim()) {
       const query = transactionSearch.trim().toLowerCase();
       const historyText = (t.settlementHistory || [])
         .flatMap((event) => [event.userName, event.note, event.createdAt, event.action])
@@ -476,7 +477,7 @@ export default function FinancialRegister({ user }) {
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
             {[
               ["unsettled", "Unsettled"],
-              ["settled", "Settled history"],
+              ...(user === "David" ? [["settled", "Settled history"]] : []),
             ].map(([view, label]) => (
               <button
                 key={view}
@@ -496,7 +497,7 @@ export default function FinancialRegister({ user }) {
                 {label}
               </button>
             ))}
-            {transactionView === "settled" && (
+            {user === "David" && transactionView === "settled" && (
               <input
                 type="search"
                 aria-label="Search settled transactions"

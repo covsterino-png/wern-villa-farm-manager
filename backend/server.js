@@ -1672,6 +1672,7 @@ app.get("/receipts", async (req, res) => {
 app.get("/transactions", async (req, res) => {
   try {
     await transactionSchemaReady;
+    const canViewSettlementHistory = req.user === "David";
     const result = await turso.execute({
       sql: `
         SELECT t.*,
@@ -1694,13 +1695,17 @@ app.get("/transactions", async (req, res) => {
              ORDER BY c.id DESC LIMIT 1)
           ) AS settledBy
         FROM transactions t
+        WHERE COALESCE(t.settled, 0) = 0 OR ? = 1
         ORDER BY COALESCE(settledAt, t.transDate) DESC, t.id DESC
       `,
+      args: [canViewSettlementHistory ? 1 : 0],
     });
 
-    const eventsResult = await turso.execute({
-      sql: "SELECT * FROM transactionEvents ORDER BY id DESC",
-    });
+    const eventsResult = canViewSettlementHistory
+      ? await turso.execute({
+          sql: "SELECT * FROM transactionEvents ORDER BY id DESC",
+        })
+      : { rows: [] };
     const eventsByTransaction = new Map();
     for (const event of eventsResult.rows) {
       const history = eventsByTransaction.get(event.transactionId) || [];
